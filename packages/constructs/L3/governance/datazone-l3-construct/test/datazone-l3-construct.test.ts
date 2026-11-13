@@ -1498,6 +1498,76 @@ describe('DataZone L3 Construct Tests', () => {
       template.hasResourceProperties('AWS::DataZone::PolicyGrant', { PolicyType: 'ADD_TO_PROJECT_MEMBER_POOL' });
     });
 
+    test('a group with iamRole creates an IAM role group profile usable in authorizations', () => {
+      const props: DataZoneL3ConstructProps = {
+        roleHelper,
+        naming: testApp.naming,
+        lakeformationManageAccessRole: { arn: 'arn:test-partition:iam::123456789012:role/test-role' },
+        dataZoneDomains: {
+          'test-domain': {
+            description: 'Domain with an IAM role group',
+            dataAdminRole: { name: 'admin' },
+            singleSignOnType: 'DISABLED',
+            userAssignment: 'MANUAL',
+            groups: { 'etl-role': { iamRole: { name: 'test-etl-role' } } },
+            authorizations: {
+              eligibleProjectMembers: { groups: ['etl-role'] },
+            },
+            domainUnits: {
+              unit1: {
+                description: 'Unit naming the role group in its authorizations',
+                authorizations: {
+                  projectCreators: { groups: ['etl-role'] },
+                },
+              },
+            },
+          },
+        },
+      };
+
+      new DataZoneL3Construct(stack, 'test', props);
+      const template = Template.fromStack(stack);
+
+      const groupProfiles = Object.entries(template.findResources('AWS::DataZone::GroupProfile'));
+      expect(groupProfiles).toHaveLength(1);
+      const [[profileId, profile]] = groupProfiles;
+      expect(profile.Properties.RolePrincipalArn).toEqual({ 'Fn::GetAtt': ['RoleResgroupetlrole', 'arn'] });
+      expect(profile.Properties.GroupIdentifier).toBeUndefined();
+
+      // Grants name the role group by its profile's ID (attrId): DataZone stores them under that ID,
+      // and the reference orders each grant after the profile.
+      const profileIdRef = JSON.stringify({ 'Fn::GetAtt': [profileId, 'Id'] });
+      const grants = Object.values(template.findResources('AWS::DataZone::PolicyGrant')).filter(
+        grant => JSON.stringify(grant.Properties.Principal?.Group?.GroupIdentifier) === profileIdRef,
+      );
+      const policyTypes = grants.map(grant => grant.Properties.PolicyType).sort();
+      expect(policyTypes).toEqual(['ADD_TO_PROJECT_MEMBER_POOL', 'CREATE_PROJECT']);
+    });
+
+    test.each([
+      ['neither ssoId nor iamRole', {}],
+      ['both ssoId and iamRole', { ssoId: 'test-sso-group', iamRole: { name: 'test-etl-role' } }],
+    ])('a group with %s is rejected', (_, group) => {
+      const props: DataZoneL3ConstructProps = {
+        roleHelper,
+        naming: testApp.naming,
+        lakeformationManageAccessRole: { arn: 'arn:test-partition:iam::123456789012:role/test-role' },
+        dataZoneDomains: {
+          'test-domain': {
+            description: 'Domain with an invalid group',
+            dataAdminRole: { name: 'admin' },
+            singleSignOnType: 'DISABLED',
+            userAssignment: 'MANUAL',
+            groups: { 'bad-group': group },
+          },
+        },
+      };
+
+      expect(() => new DataZoneL3Construct(stack, 'test', props)).toThrow(
+        'Exactly one of ssoId or iamRole must be specified for group bad-group',
+      );
+    });
+
     test('authorizations on nested domain unit creates policies', () => {
       const props: DataZoneL3ConstructProps = {
         roleHelper,

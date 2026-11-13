@@ -47,6 +47,7 @@ import { Construct } from 'constructs';
 import {
   AssociatedAccountProps,
   BaseDomainProps,
+  DataZoneGroup,
   DataZoneDomainProps,
   NamedDomainUnits,
   SageMakerDomainProps,
@@ -345,11 +346,13 @@ export class CommonDomainHelper {
       }),
     );
 
-    // Map groups to their SSO IDs
+    // Map groups to their SSO IDs, or to role ARNs for IAM role groups
     const groups = Object.fromEntries(
       Object.entries(domainProps.groups || {}).map(([groupName, groupProps]) => [
         groupName,
-        { identifier: groupProps.ssoId },
+        groupProps.iamRole
+          ? { rolePrincipalArn: this.resolveGroupIdentifier(groupName, groupProps) }
+          : { identifier: this.resolveGroupIdentifier(groupName, groupProps) },
       ]),
     );
 
@@ -436,6 +439,7 @@ export class CommonDomainHelper {
         rootAuthPolicies,
         domainProps,
         domain.attrRootDomainUnitId,
+        profileManagement.groupProfiles,
       );
     }
 
@@ -1058,6 +1062,7 @@ export class CommonDomainHelper {
           authPolicies,
           domainProps,
           rootDomainUnitId,
+          userProfiles.domainGroups,
         );
       }
 
@@ -1083,6 +1088,7 @@ export class CommonDomainHelper {
     policies: Record<string, AuthorizationPolicy>,
     domainProps?: DataZoneDomainProps,
     rootDomainUnitId?: string,
+    groupProfiles?: { [name: string]: CfnGroupProfile },
   ): DataZoneAuthorizationConstruct {
     try {
       const authorizationConstruct = this.createDataZoneAuthorizationConstruct(
@@ -1093,6 +1099,7 @@ export class CommonDomainHelper {
         policies,
         domainProps,
         rootDomainUnitId,
+        groupProfiles,
       );
 
       return authorizationConstruct;
@@ -1105,6 +1112,16 @@ export class CommonDomainHelper {
     }
   }
 
+  // Returns a group's SSO ID, or the ARN of its IAM role; exactly one of the two must be set
+  private resolveGroupIdentifier(groupName: string, groupProps: DataZoneGroup): string {
+    if (!groupProps.ssoId === !groupProps.iamRole) {
+      throw new Error(`Exactly one of ssoId or iamRole must be specified for group ${groupName}`);
+    }
+    return groupProps.iamRole
+      ? this.props.roleHelper.resolveRoleRefWithRefId(groupProps.iamRole, `group-${groupName}`).arn()
+      : (groupProps.ssoId as string);
+  }
+
   // Creates DataZone authorization construct with resolved user/group/account identifiers
   private createDataZoneAuthorizationConstruct(
     id: string,
@@ -1114,6 +1131,7 @@ export class CommonDomainHelper {
     policies: Record<string, AuthorizationPolicy>,
     domainProps?: DataZoneDomainProps,
     rootDomainUnitId?: string,
+    groupProfiles?: { [name: string]: CfnGroupProfile },
   ): DataZoneAuthorizationConstruct {
     // Resolve user identifiers from IAM roles or SSO IDs
     const userIdentifiers: { [name: string]: string } = Object.fromEntries(
@@ -1127,9 +1145,17 @@ export class CommonDomainHelper {
         .filter(([, identifier]) => identifier),
     );
 
-    // Resolve group identifiers from SSO IDs
+    // Resolve group identifiers: SSO groups by SSO ID; IAM role groups by their profile's attrId.
+    // DataZone stores a grant on a role group under the profile's ID, and removing one by role ARN
+    // fails, so the grant must name the profile; referencing attrId also orders it after the
+    // profile. Only callers whose policies name config groups pass groupProfiles; without them,
+    // role groups are left out and can't be named.
     const groupIdentifiers: { [name: string]: string } = Object.fromEntries(
-      Object.entries(domainProps?.groups ?? {}).map(([groupName, groupProps]) => [groupName, groupProps.ssoId]),
+      Object.entries(domainProps?.groups ?? {}).flatMap(([groupName, groupProps]): [string, string][] => {
+        if (!groupProps.iamRole) return groupProps.ssoId ? [[groupName, groupProps.ssoId]] : [];
+        const profile = groupProfiles?.[groupName];
+        return profile ? [[groupName, profile.attrId]] : [];
+      }),
     );
 
     // Resolve account identifiers from CDK role ARNs
